@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+      # Renovate's automergeType=branch needs CI to run on its branches so
+      # it can see passing checks before pushing to main.
+      - 'renovate/**'
   pull_request:
   workflow_dispatch:
 

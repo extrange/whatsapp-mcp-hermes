@@ -66,6 +66,19 @@ Every call is appended to `/store/audit.log` (viewable via the `get_audit_log` t
 | `mark_read` | — | Mark a chat read via the chat-level app-state mark (audited) |
 | `get_audit_log` | ✓ | Recent `mark_read` audit entries |
 
+## Development
+
+```bash
+devenv shell   # nix environment (node 24 + pre-commit hooks)
+npm test       # node:test suite (tests/) — also runs as a pre-commit hook
+devenv test    # exactly what CI runs: git hooks + the test suite
+```
+
+Pure JID/mark logic lives in `lib/jids.mjs` (dependency-free); store
+behaviour is tested against temp-dir SQLite stores via `openStore(storeDir)`.
+Dependency updates are managed by Renovate (`extrange/renovate-config:all`,
+branch automerge gated on the lint workflow — which runs the test suite).
+
 ## Configuration
 
 ### Environment
