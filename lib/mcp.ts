@@ -1,29 +1,40 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { config } from './config.mjs';
-import { renderRow, formatTs } from './render.mjs';
-import { readAudit, renderAuditEntry } from './audit.mjs';
-import { chatKind } from './jids.mjs';
+import { config } from './config.js';
+import { renderRow, formatTs } from './render.js';
+import { readAudit, renderAuditEntry } from './audit.js';
+import { chatKind } from './jids.js';
+import type { ContactRow } from './store.js';
+import type { openStore } from './store.js';
+import type { startArchive } from './whatsapp.js';
+
+type Store = ReturnType<typeof openStore>;
+type Wa = ReturnType<typeof startArchive>;
 
 const READ_ONLY = { readOnlyHint: true };
 const IMG_MAX_BYTES = 4 * 1024 * 1024;
 
-function text(s) {
+function text(s: string): CallToolResult {
   return { content: [{ type: 'text', text: s }] };
 }
 
-function fail(err) {
-  return { content: [{ type: 'text', text: `Error: ${err?.message || err}` }], isError: true };
+function fail(err: unknown): CallToolResult {
+  return {
+    content: [{ type: 'text', text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
+    isError: true,
+  };
 }
 
 /**
  * Build a fresh McpServer (the HTTP transport is stateless: one server +
  * transport per request, per the MCP SDK's stateless streamable-HTTP pattern).
  */
-export function createMcpServer({ store, wa }) {
+export function createMcpServer({ store, wa }: { store: Store; wa: Wa }) {
   const server = new McpServer({ name: 'wa-archive', version: '0.1.0' });
 
   server.registerTool(
@@ -229,6 +240,7 @@ export function createMcpServer({ store, wa }) {
         if (!row.media_mime) {
           return text(`Message ${message_id} carries no media (type: ${row.msg_type || 'unknown'}).`);
         }
+        const mime = row.media_mime;
         let abs = row.media_path ? path.join(config.store, row.media_path) : null;
         if (!abs || !fs.existsSync(abs)) {
           const fetched = await wa.fetchMedia(row);
@@ -239,12 +251,14 @@ export function createMcpServer({ store, wa }) {
             );
           }
           row = store.messageById(message_id);
+          if (!row?.media_path) return fail(new Error(`media row vanished for ${message_id}`));
           abs = path.join(config.store, row.media_path);
         }
         // Read-only mirror of the archive media dir inside the hermes container.
-        const hermesPath = `/wa-media/${row.media_path.replace(/^media\//, '')}`;
+        const mediaPath = row.media_path;
+        if (!mediaPath) return fail(new Error(`media path missing for ${message_id}`));
+        const hermesPath = `/wa-media/${mediaPath.replace(/^media\//, '')}`;
         const stat = fs.statSync(abs);
-        const mime = row.media_mime;
         if (mime.startsWith('image/') && !mime.includes('webp') && stat.size <= IMG_MAX_BYTES) {
           const data = fs.readFileSync(abs).toString('base64');
           return {
@@ -280,9 +294,9 @@ export function createMcpServer({ store, wa }) {
     async ({ query }) => {
       try {
         const q = query.trim();
-        const lines = [];
-        const fmtContact = (c) => {
-          const parts = [];
+        const lines: string[] = [];
+        const fmtContact = (c: ContactRow): string => {
+          const parts: string[] = [];
           if (c.jid) parts.push(`jid: ${c.jid}`);
           if (c.pn) parts.push(`phone: +${c.pn}`);
           if (c.lid) parts.push(`lid: ${c.lid}`);
@@ -292,8 +306,9 @@ export function createMcpServer({ store, wa }) {
           if (c.username) parts.push(`username: ${c.username}`);
           return parts.join(' | ');
         };
-        const fmtChat = (jid) => {
-          const chat = jid ? store.getChat(jid) : null;
+        const fmtChat = (jid: string | null | undefined): string | null => {
+          if (!jid) return null;
+          const chat = store.getChat(jid);
           if (!chat) return null;
           const bits = [`chat: ${store.chatDisplayName(jid)} (${jid})`];
           if (chat.unread_count > 0) bits.push(`unread: ${chat.unread_count}`);
@@ -301,7 +316,7 @@ export function createMcpServer({ store, wa }) {
           if (chat.latest_ts) bits.push(`last: ${formatTs(chat.latest_ts)}`);
           return bits.join(', ');
         };
-        const pushChatFor = (contact, jid) => {
+        const pushChatFor = (contact: ContactRow | undefined, jid: string | null | undefined): void => {
           const line =
             fmtChat(jid) ||
             (contact?.pn ? fmtChat(`${contact.pn}@s.whatsapp.net`) : null) ||
@@ -399,7 +414,12 @@ export function createMcpServer({ store, wa }) {
  * The SDK pattern: fresh server + transport (sessionIdGenerator: undefined,
  * JSON responses) per POST.
  */
-export async function handleMcpRequest(req, res, body, deps) {
+export async function handleMcpRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: unknown,
+  deps: { store: Store; wa: Wa }
+): Promise<void> {
   const server = createMcpServer(deps);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

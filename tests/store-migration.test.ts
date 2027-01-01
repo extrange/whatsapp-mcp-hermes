@@ -2,20 +2,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openStore } from '../lib/store.mjs';
-import { sanitizeFilename } from '../lib/render.mjs';
-import { tempDir, seedMessage, seedMediaFile } from './helpers.mjs';
+import { openStore } from '../lib/store.js';
+import { sanitizeFilename } from '../lib/render.js';
+import { tempDir, seedMessage, seedMediaFile } from './helpers.js';
+import type { MessageRow } from '../lib/store.js';
 
 const LIST = '1700000000@broadcast';
 const SENDER = '6591234567@s.whatsapp.net';
 const SENDER_DIR = sanitizeFilename(SENDER);
 
 /** Open a store over dir (migration runs on every open). Caller closes. */
-function open(dir) {
+function open(dir: string) {
   return openStore(dir);
 }
 
-function seedListChat(dir) {
+function seedListChat(dir: string) {
   let store = open(dir);
   store.upsertChat({ jid: LIST, name: 'Alfred goh', latestTs: 500, unreadCount: 3 });
   const mediaRel = seedMediaFile(
@@ -46,12 +47,12 @@ test('migration: received list messages move to the sender chat, media follows',
   // Message moved to the sender chat; wire key preserved verbatim.
   const row = store.db
     .prepare('SELECT * FROM messages WHERE id = ?')
-    .get('MSG1');
+    .get('MSG1') as MessageRow;
   assert.equal(row.chat_jid, SENDER);
-  assert.equal(JSON.parse(row.key_json).remoteJid, LIST);
+  assert.equal(JSON.parse(row.key_json!).remoteJid, LIST);
   // Media moved to the sender's dir; DB path updated; old dir gone.
   assert.equal(row.media_path, `media/${SENDER_DIR}/${SENDER_DIR}__MSG1.jpg`);
-  assert.ok(fs.existsSync(path.join(dir, row.media_path)));
+  assert.ok(fs.existsSync(path.join(dir, row.media_path!)));
   assert.equal(fs.existsSync(path.join(dir, 'media', sanitizeFilename(LIST))), false);
   // Sender chat created; watermark advanced to the migrated message.
   const chat = store.getChat(SENDER);
@@ -61,9 +62,11 @@ test('migration: received list messages move to the sender chat, media follows',
   // Orphaned list chat row dropped.
   assert.equal(store.getChat(LIST), undefined);
   // FTS still resolves the moved message.
-  const hits = store.db
-    .prepare("SELECT COUNT(*) n FROM messages_fts WHERE messages_fts MATCH 'happy'")
-    .get().n;
+  const hits = (
+    store.db
+      .prepare("SELECT COUNT(*) n FROM messages_fts WHERE messages_fts MATCH 'happy'")
+      .get() as { n: number }
+  ).n;
   assert.ok(hits >= 1);
 });
 
@@ -77,9 +80,9 @@ test('migration: own list messages stay; list row kept while messages remain', (
   store = open(dir); // migration
   t.after(() => store.close());
 
-  assert.equal(store.getChat(LIST).name, 'My list'); // row kept (OWN1 remains)
-  const own = store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'OWN1'").get();
-  const theirs = store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'THEIR1'").get();
+  assert.equal(store.getChat(LIST)!.name, 'My list'); // row kept (OWN1 remains)
+  const own = store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'OWN1'").get() as { chat_jid: string };
+  const theirs = store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'THEIR1'").get() as { chat_jid: string };
   assert.equal(own.chat_jid, LIST); // own messages stay on the list chat
   assert.equal(theirs.chat_jid, SENDER); // received ones moved
 });
@@ -97,9 +100,18 @@ test('migration: status@broadcast and sender-less rows are left alone', (t) => {
   t.after(() => store.close());
 
   assert.ok(store.getChat('status@broadcast')); // status never migrated
-  assert.equal(store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'ST1'").get().chat_jid, 'status@broadcast');
-  assert.equal(store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'NOSND'").get().chat_jid, LIST);
-  assert.equal(store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'SELF'").get().chat_jid, LIST);
+  assert.equal(
+    (store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'ST1'").get() as { chat_jid: string }).chat_jid,
+    'status@broadcast'
+  );
+  assert.equal(
+    (store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'NOSND'").get() as { chat_jid: string }).chat_jid,
+    LIST
+  );
+  assert.equal(
+    (store.db.prepare("SELECT chat_jid FROM messages WHERE id = 'SELF'").get() as { chat_jid: string }).chat_jid,
+    LIST
+  );
   assert.ok(store.getChat(LIST)); // rows remained -> list chat kept
 });
 
@@ -111,11 +123,11 @@ test('migration: idempotent — a second pass changes nothing', (t) => {
   store = open(dir); // second migration — must be a no-op
   t.after(() => store.close());
 
-  const row = store.db.prepare("SELECT * FROM messages WHERE id = 'MSG1'").get();
+  const row = store.db.prepare("SELECT * FROM messages WHERE id = 'MSG1'").get() as MessageRow;
   assert.equal(row.chat_jid, SENDER);
   assert.equal(row.media_path, `media/${SENDER_DIR}/${SENDER_DIR}__MSG1.jpg`);
   assert.equal(store.getChat(LIST), undefined);
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM messages').get().n, 1);
+  assert.equal((store.db.prepare('SELECT COUNT(*) n FROM messages').get() as { n: number }).n, 1);
 });
 
 test('migration: id collision keeps the target row and drops the source', (t) => {
@@ -135,7 +147,7 @@ test('migration: id collision keeps the target row and drops the source', (t) =>
   store = open(dir); // migration
   t.after(() => store.close());
 
-  const rows = store.db.prepare("SELECT * FROM messages WHERE id = 'MSG1'").all();
+  const rows = store.db.prepare("SELECT * FROM messages WHERE id = 'MSG1'").all() as MessageRow[];
   assert.equal(rows.length, 1); // INSERT OR IGNORE: target kept, source dropped
   assert.equal(rows[0].chat_jid, SENDER);
   assert.equal(rows[0].text, 'target original');
@@ -152,7 +164,7 @@ test('migration: existing target chat keeps its name and newer watermark', (t) =
   store = open(dir); // migration
   t.after(() => store.close());
 
-  const chat = store.getChat(SENDER);
+  const chat = store.getChat(SENDER)!;
   assert.equal(chat.name, 'Saved name');
   assert.equal(chat.latest_ts, 900); // MAX — older migrated message does not regress it
   assert.equal(chat.unread_count, 4); // migration never touches unread

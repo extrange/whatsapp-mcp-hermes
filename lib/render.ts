@@ -1,7 +1,8 @@
 import { normalizeMessageContent } from 'baileys';
-import { config } from './config.mjs';
+import type { WAMessageContent } from 'baileys';
+import { config } from './config.js';
 
-const MIME_EXT = {
+const MIME_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
   'image/png': 'png',
@@ -20,17 +21,25 @@ const MIME_EXT = {
   'text/csv': 'csv',
 };
 
-export function extForMime(mime) {
+export function extForMime(mime: string | null | undefined): string {
   if (!mime) return 'bin';
   return MIME_EXT[mime.toLowerCase()] || 'bin';
 }
+
+/** WhatsApp messageTimestamp as it arrives: epoch seconds, ms, or a protobuf Long. */
+export type TimestampLike =
+  | number
+  | string
+  | { toNumber?: () => number; low?: number; high?: number }
+  | null
+  | undefined;
 
 /** WhatsApp messageTimestamp is epoch seconds; be defensive about ms and
  *  protobuf Long objects (some delivery paths — placeholders, phone re-sends —
  *  hand us a Long, for which plain Number() is NaN). Never silently fabricate
  *  arrival time: warn when the fallback fires. */
-export function toSeconds(ts) {
-  let n;
+export function toSeconds(ts: TimestampLike): number {
+  let n: number;
   if (ts == null) {
     n = NaN;
   } else if (typeof ts === 'object') {
@@ -47,7 +56,7 @@ export function toSeconds(ts) {
   return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
 }
 
-export function formatTs(ts) {
+export function formatTs(ts: number): string {
   const d = new Date(ts * 1000);
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: config.tz,
@@ -58,28 +67,50 @@ export function formatTs(ts) {
     minute: '2-digit',
     hour12: false,
   }).formatToParts(d);
-  const get = (type) => parts.find((p) => p.type === type)?.value ?? '?';
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '?';
   return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
 }
 
-export function phoneFromJid(jid) {
+export function phoneFromJid(jid: string | null | undefined): string {
   if (!jid) return '';
   const [local, domain] = jid.split('@');
   if (domain === 's.whatsapp.net') return `+${local}`;
   return jid;
 }
 
+/** Minimal message shape the content parsers read. */
+export interface RawMessage {
+  message?: WAMessageContent | null;
+}
+
+export interface ParsedContent {
+  text: string | null;
+  msgType: string;
+  mediaMime: string | null;
+  mediaKind: 'image' | 'video' | 'audio' | 'document' | null;
+}
+
 /**
  * Parse a WAMessage into { text, msgType, mediaMime, mediaKind } using the
  * normalized content. mediaKind is 'image'|'video'|'audio'|'document'|null.
  */
-export function parseContent(msg) {
-  const content = normalizeMessageContent(msg.message || {});
-  let text = null;
+export function parseContent(msg: RawMessage): ParsedContent {
+  // Baileys' generated proto types miss a few fields that exist on the wire
+  // (and that we read defensively) — widen for those.
+  const content = normalizeMessageContent(msg.message ?? null) as
+    | (WAMessageContent & {
+        eventResponseMessage?: { response?: number };
+        groupMessage?: unknown;
+      })
+    | undefined;
+  let text: string | null = null;
   let msgType = 'other';
-  let mediaMime = null;
-  let mediaKind = null;
+  let mediaMime: string | null = null;
+  let mediaKind: ParsedContent['mediaKind'] = null;
 
+  if (!content) {
+    return { text, msgType, mediaMime, mediaKind };
+  }
   if (content.conversation) {
     text = content.conversation;
     msgType = 'text';
@@ -126,33 +157,44 @@ export function parseContent(msg) {
   } else if (content.contactsArrayMessage) {
     msgType = 'contact';
     const names = (content.contactsArrayMessage.contacts || [])
-      .map((c) => c.displayName || c.vcardName)
+      .map((c) => {
+        const cc = c as { displayName?: string; vcardName?: string };
+        return cc.displayName || cc.vcardName;
+      })
       .filter(Boolean);
     text = `[contacts: ${names.join(', ') || 'unknown'}]`;
   } else if (content.reactionMessage) {
     msgType = 'reaction';
     text = `[reaction: ${content.reactionMessage.text || ''} → ${content.reactionMessage.key?.id || '?'}]`;
   } else if (content.pollCreationMessage || content.pollCreationMessageV2 || content.pollCreationMessageV3) {
-    const poll =
-      content.pollCreationMessage || content.pollCreationMessageV2 || content.pollCreationMessageV3;
+    const poll = (
+      content.pollCreationMessage || content.pollCreationMessageV2 || content.pollCreationMessageV3
+    )!; // the enclosing condition guarantees one of the three
     const opts = (poll.options || []).map((o) => o.optionName).filter(Boolean);
     msgType = 'poll';
     text = `[poll: ${poll.name || '?'}${opts.length ? ` — ${opts.join(' / ')}` : ''}]`;
   } else if (content.eventMessage) {
     msgType = 'event';
-    text = `[event: ${content.eventMessage.conversationTitle || content.eventMessage.name || '?'}]`;
+    const ev = content.eventMessage as { conversationTitle?: string; name?: string };
+    text = `[event: ${ev.conversationTitle || ev.name || '?'}]`;
   } else if (content.eventResponseMessage) {
     msgType = 'event-response';
-    text = `[event response: ${content.eventResponseMessage.response === 1 ? 'yes' : content.eventResponseMessage.response === 2 ? 'no' : 'maybe'}]`;
+    const r = content.eventResponseMessage.response;
+    text = `[event response: ${r === 1 ? 'yes' : r === 2 ? 'no' : 'maybe'}]`;
   } else if (content.buttonsMessage) {
     msgType = 'buttons';
-    text = `[buttons: ${content.buttonsMessage.contentText || content.buttonsMessage.headerText || '?'}]`;
+    const b = content.buttonsMessage as { contentText?: string; headerText?: string };
+    text = `[buttons: ${b.contentText || b.headerText || '?'}]`;
   } else if (content.listResponseMessage) {
     msgType = 'list-response';
-    text = `[list reply: ${content.listResponseMessage.title || content.listResponseMessage.rowId || '?'}]`;
+    const l = content.listResponseMessage as { title?: string; rowId?: string };
+    text = `[list reply: ${l.title || l.rowId || '?'}]`;
   } else if (content.interactiveResponseMessage) {
     msgType = 'interactive';
-    const ir = content.interactiveResponseMessage.interactiveMessageContent?.[0];
+    const irw = content.interactiveResponseMessage as {
+      interactiveMessageContent?: Array<{ body?: { text?: string }; title?: string }>;
+    };
+    const ir = irw.interactiveMessageContent?.[0];
     text = `[interactive reply: ${ir?.body?.text || ir?.title || '?'}]`;
   } else if (content.protocolMessage) {
     msgType = 'protocol';
@@ -170,21 +212,38 @@ export function parseContent(msg) {
 }
 
 /** Known fileLength (if any) for a media message, in bytes, or null. */
-export function mediaLength(msg) {
-  const content = normalizeMessageContent(msg.message || {});
-  for (const key of ['imageMessage', 'videoMessage', 'documentMessage', 'audioMessage', 'stickerMessage']) {
+export function mediaLength(msg: RawMessage): number | null {
+  const content = normalizeMessageContent(msg.message ?? null);
+  if (!content) return null;
+  for (const key of ['imageMessage', 'videoMessage', 'documentMessage', 'audioMessage', 'stickerMessage'] as const) {
     const len = content[key]?.fileLength;
     if (typeof len === 'number' && len > 0) return len;
   }
   return null;
 }
 
-export function isMediaMessage(msg) {
+export function isMediaMessage(msg: RawMessage): boolean {
   return parseContent(msg).mediaKind !== null;
 }
 
+/** One stored DB row as far as rendering cares. */
+export interface RenderRow {
+  id: string;
+  ts: number;
+  from_me: number;
+  sender_jid: string | null;
+  sender_name: string | null;
+  text: string | null;
+  msg_type: string | null;
+  media_path: string | null;
+  media_mime: string | null;
+  media_status: string | null;
+  edited: number;
+  deleted: number;
+}
+
 /** Render one stored DB row as a readable line. */
-export function renderRow(row, chatName, senderDisplay) {
+export function renderRow(row: RenderRow, chatName: string | null | undefined, senderDisplay: string | null | undefined): string {
   const who = row.from_me
     ? 'me'
     : senderDisplay || row.sender_name || phoneFromJid(row.sender_jid) || row.sender_jid || '?';
@@ -200,6 +259,6 @@ export function renderRow(row, chatName, senderDisplay) {
   return line;
 }
 
-export function sanitizeFilename(s) {
+export function sanitizeFilename(s: string): string {
   return String(s).replace(/[^A-Za-z0-9._-]/g, '_');
 }

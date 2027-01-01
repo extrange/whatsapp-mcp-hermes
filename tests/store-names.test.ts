@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { tempStore } from './helpers.mjs';
+import { tempStore } from './helpers.js';
 
 const LID = '115736634744919@lid';
 const PN = '6587184811@s.whatsapp.net';
@@ -51,18 +51,18 @@ test('resolveContactRecord: merges the LID/PN pair in both directions', (t) => {
   // LID row carries the push name; the phone saved the name on the PN row.
   store.upsertContact({ jid: LID, namePush: 'Alfred goh', pn: PN_DIGITS });
   store.upsertContact({ jid: PN, nameSaved: 'Alfred ManaDr' });
-  const fromLid = store.resolveContactRecord(LID);
+  const fromLid = store.resolveContactRecord(LID)!;
   assert.equal(fromLid.name_saved, 'Alfred ManaDr');
   assert.equal(fromLid.name_push, 'Alfred goh');
-  const fromPn = store.resolveContactRecord(PN);
+  const fromPn = store.resolveContactRecord(PN)!;
   assert.equal(fromPn.name_saved, 'Alfred ManaDr');
   assert.equal(fromPn.name_push, 'Alfred goh');
   // Bare phone number resolves too.
-  const fromDigits = store.resolveContactRecord(PN_DIGITS);
+  const fromDigits = store.resolveContactRecord(PN_DIGITS)!;
   assert.equal(fromDigits.name_saved, 'Alfred ManaDr');
   // No pair -> the row as-is.
   store.upsertContact({ jid: '999888777@lid', namePush: 'Solo' });
-  const solo = store.resolveContactRecord('999888777@lid');
+  const solo = store.resolveContactRecord('999888777@lid')!;
   assert.equal(solo.name_push, 'Solo');
   assert.equal(solo.name_saved, null);
 });
@@ -85,17 +85,17 @@ test('backfill: refreshes placeholders and aligns saved names; leaves the rest',
   // E: group — never touched.
   store.upsertChat({ jid: '120363111111111@g.us', name: '+6590005555', isGroup: 1, latestTs: 5 });
 
-  const bf = store.backfill();
-  assert.equal(store.getChat('111000111@lid').name, 'Real Name');
-  assert.equal(store.getChat('222000222@lid').name, 'Saved Name');
-  assert.equal(store.getChat('333000333@lid').name, '+6590003333');
-  assert.equal(store.getChat('444000444@lid').name, 'Old seed name');
-  assert.equal(store.getChat('120363111111111@g.us').name, '+6590005555');
+  store.backfill();
+  assert.equal(store.getChat('111000111@lid')!.name, 'Real Name');
+  assert.equal(store.getChat('222000222@lid')!.name, 'Saved Name');
+  assert.equal(store.getChat('333000333@lid')!.name, '+6590003333');
+  assert.equal(store.getChat('444000444@lid')!.name, 'Old seed name');
+  assert.equal(store.getChat('120363111111111@g.us')!.name, '+6590005555');
   // Idempotent: a second pass changes nothing.
   const bf2 = store.backfill();
   assert.equal(bf2.savedAligned, 0);
-  assert.equal(store.getChat('111000111@lid').name, 'Real Name');
-  assert.equal(store.getChat('222000222@lid').name, 'Saved Name');
+  assert.equal(store.getChat('111000111@lid')!.name, 'Real Name');
+  assert.equal(store.getChat('222000222@lid')!.name, 'Saved Name');
   // Aligned names are searchable.
   assert.deepEqual(
     store.listChats({ query: 'saved name', limit: 5 }).map((c) => c.jid),

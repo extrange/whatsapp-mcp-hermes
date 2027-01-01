@@ -1,17 +1,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openStore } from '../lib/store.mjs';
+import type { TestContext } from 'node:test';
+import { openStore } from '../lib/store.js';
+import type { MessageRow } from '../lib/store.js';
+
+type Store = ReturnType<typeof openStore>;
 
 /** Temp dir, removed when the test finishes. */
-export function tempDir(t) {
+export function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-archive-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
 /** Isolated store in a temp dir; closed and removed after the test. */
-export function tempStore(t) {
+export function tempStore(t: TestContext): { store: Store; dir: string } {
   const dir = tempDir(t);
   const store = openStore(dir);
   t.after(() => {
@@ -25,7 +29,7 @@ export function tempStore(t) {
 }
 
 /** Seed a message row with sane defaults. */
-export function seedMessage(store, chatJid, id, over = {}) {
+export function seedMessage(store: Store, chatJid: string, id: string, over: Partial<MessageRow> = {}): void {
   store.upsertMessage({
     chat_jid: chatJid,
     id,
@@ -46,7 +50,7 @@ export function seedMessage(store, chatJid, id, over = {}) {
 }
 
 /** Write a media file under the store dir; returns its store-relative path. */
-export function seedMediaFile(dir, relPath, content = 'jpeg-bytes') {
+export function seedMediaFile(dir: string, relPath: string, content = 'jpeg-bytes'): string {
   const abs = path.join(dir, relPath);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, content);

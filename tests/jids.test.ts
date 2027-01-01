@@ -7,7 +7,7 @@ import {
   chatKind,
   buildMarkKey,
   listAnchorNote,
-} from '../lib/jids.mjs';
+} from '../lib/jids.js';
 
 const LIST = '1700000000@broadcast';
 const SENDER = '6591234567@s.whatsapp.net';
@@ -34,7 +34,7 @@ test('isUnmarkableJid: only statuses and newsletters', () => {
 });
 
 test('listMessageStoreJid: own lists and statuses stay on the wire JID', () => {
-  const msg = (participant) => ({ key: { remoteJid: LIST, participant } });
+  const msg = (participant: string | undefined) => ({ key: { remoteJid: LIST, participant } });
   // Someone else's list -> stored under the sender.
   assert.equal(listMessageStoreJid(msg(SENDER), LIST, false), SENDER);
   // Own list message -> stays on the list chat (that is how the phone shows it).
@@ -79,7 +79,7 @@ test('buildMarkKey: participant rules for groups and broadcast lists', () => {
   const chatJid = '120363@g.us';
   // Received message WITH a sender -> participant added.
   const withSender = { id: 'M', from_me: 0, sender_jid: SENDER, key_json: null };
-  assert.equal(buildMarkKey(withSender, chatJid, true).participant, SENDER);
+  assert.equal(buildMarkKey(withSender, chatJid, true)?.participant, SENDER);
   // Received message WITHOUT sender info -> no valid key (never emit one).
   const noSender = { id: 'M', from_me: 0, sender_jid: null, key_json: null };
   assert.equal(buildMarkKey(noSender, chatJid, true), null);
@@ -101,11 +101,11 @@ test('buildMarkKey: participant rules for groups and broadcast lists', () => {
 test('buildMarkKey: malformed key_json falls back, null row is null', () => {
   const bad = { id: 'M', from_me: 0, sender_jid: SENDER, key_json: '{not json' };
   const k = buildMarkKey(bad, '6591234567@s.whatsapp.net', false);
-  assert.equal(k.id, 'M');
-  assert.equal(k.remoteJid, '6591234567@s.whatsapp.net');
+  assert.equal(k?.id, 'M');
+  assert.equal(k?.remoteJid, '6591234567@s.whatsapp.net');
   // key_json without id/remoteJid -> fallback.
   const partial = { id: 'M', from_me: 1, sender_jid: null, key_json: '{"foo":1}' };
-  assert.equal(buildMarkKey(partial, 'chat@x', false).remoteJid, 'chat@x');
+  assert.equal(buildMarkKey(partial, 'chat@x', false)?.remoteJid, 'chat@x');
   assert.equal(buildMarkKey(null, 'chat@x', false), null);
 });
 

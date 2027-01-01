@@ -66,19 +66,6 @@ Every call is appended to `/store/audit.log` (viewable via the `get_audit_log` t
 | `mark_read` | — | Mark a chat read via the chat-level app-state mark (audited) |
 | `get_audit_log` | ✓ | Recent `mark_read` audit entries |
 
-## Development
-
-```bash
-devenv shell   # nix environment (node 24 + pre-commit hooks)
-npm test       # node:test suite (tests/) — also runs as a pre-commit hook
-devenv test    # exactly what CI runs: git hooks + the test suite
-```
-
-Pure JID/mark logic lives in `lib/jids.mjs` (dependency-free); store
-behaviour is tested against temp-dir SQLite stores via `openStore(storeDir)`.
-Dependency updates are managed by Renovate (`extrange/renovate-config:all`,
-branch automerge gated on the lint workflow — which runs the test suite).
-
 ## Configuration
 
 ### Environment
@@ -174,20 +161,28 @@ docker compose up -d wa-archive
 ## Development
 
 ```bash
-devenv shell          # nix dev shell (hooks + node 24)
-npm install
-WA_ARCHIVE_TOKEN=dev WA_ARCHIVE_STORE=/tmp/wa-dev node index.mjs
+devenv shell                                   # nix dev shell (hooks + node 24)
+npm ci                                         # deps (typescript + @types are dev deps)
+npm run build                                  # tsc -> dist/
+WA_ARCHIVE_TOKEN=dev WA_ARCHIVE_STORE=/tmp/wa-dev npm start
+npm test                                       # tsc + node:test suite (also a hook)
 ```
 
-Pre-commit hooks (git-hooks.nix via devenv): whitespace/EOL/YAML/JSON/large-file
-checks, actionlint, gitleaks/detect-private-keys, and `node --check` on staged
-`.mjs` files. CI runs them via `devenv test` (`extrange/actions` reusable workflow).
+Pure JID/mark logic lives in `lib/jids.ts` (dependency-free); store behaviour
+is tested against temp-dir SQLite stores via `openStore(storeDir)`. CI runs the
+hooks via `devenv test` (`extrange/actions` reusable workflow): whitespace/EOL/
+YAML/JSON/large-file checks, actionlint, gitleaks/detect-private-keys,
+`tsc --noEmit`, and the test suite. Dependency updates are managed by Renovate
+(`extrange/renovate-config:all`, branch automerge gated on that CI — so a
+breaking update never reaches main without the suite going red first).
 
 ## Dev notes
 
-- Node ≥22, ESM. Dependencies: `baileys` (protocol), `better-sqlite3` (store; pinned
-  to `^12.11.1` to satisfy Baileys' optional peer range), `@modelcontextprotocol/sdk`
-  (stateless streamable HTTP), `zod`, `qrcode`/`qrcode-terminal` (pairing).
+- Node ≥22, ESM, TypeScript (strict; `tsc` compiles `index.ts` + `lib/` +
+  `tests/` to `dist/`). Dependencies: `baileys` (protocol), `better-sqlite3`
+  (store; pinned to `^12.11.1` to satisfy Baileys' optional peer range),
+  `@modelcontextprotocol/sdk` (stateless streamable HTTP), `zod`,
+  `qrcode`/`qrcode-terminal` (pairing).
 - Message handling must treat `messages.upsert` types `notify` **and** `append`
   identically for archiving — `append` carries the offline backlog; Baileys' own doc
   examples that drop non-`notify` events would silently lose it.

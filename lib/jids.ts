@@ -4,6 +4,32 @@
  * tests can import it cheaply.
  */
 
+/** A stored message row, as far as the mark logic cares (SQLite SELECT shape). */
+export interface MarkKeyRow {
+  id: string;
+  from_me: number;
+  sender_jid: string | null;
+  key_json: string | null;
+}
+
+/**
+ * A WhatsApp message key as stored in key_json. The server's key carries
+ * more than the proto core (participantAlt, addressingMode, …) — unknown
+ * fields pass through verbatim.
+ */
+export interface StoredKey {
+  remoteJid?: string;
+  id?: string;
+  fromMe?: boolean;
+  participant?: string;
+  [extra: string]: unknown;
+}
+
+/** Minimal message shape listMessageStoreJid reads. */
+export interface IncomingMsgLike {
+  key?: { participant?: string | null } | null;
+}
+
 /**
  * Broadcast-list chat JID: <digits>@broadcast is a list's transport JID
  * (derived from its creation timestamp). status@broadcast is a status, not a
@@ -13,25 +39,25 @@
  * list messages (fromMe) stay on the list chat, which is how the phone shows
  * them.
  */
-export function isBroadcastListJid(jid) {
+export function isBroadcastListJid(jid: unknown): boolean {
   return typeof jid === 'string' && jid.endsWith('@broadcast') && jid !== 'status@broadcast';
 }
 
 /** The store JID for an incoming message: someone else's broadcast list is
  * stored under the sender's chat; everything else stays on the wire JID. */
-export function listMessageStoreJid(msg, chatJid, fromMe) {
+export function listMessageStoreJid(msg: IncomingMsgLike | null | undefined, chatJid: string, fromMe: boolean): string {
   if (fromMe || !isBroadcastListJid(chatJid)) return chatJid;
   const sender = msg?.key?.participant;
   return sender && sender !== chatJid ? sender : chatJid;
 }
 
 /** Statuses and newsletters have no chat-level mark; broadcast lists do. */
-export function isUnmarkableJid(jid) {
+export function isUnmarkableJid(jid: unknown): boolean {
   return typeof jid === 'string' && (jid.startsWith('status@') || jid.endsWith('@newsletter'));
 }
 
 /** Chat classification for display flags: group / status / broadcast-list / dm. */
-export function chatKind(jid, isGroup) {
+export function chatKind(jid: unknown, isGroup?: number | boolean): string {
   if (isGroup) return 'group';
   if (typeof jid !== 'string') return 'dm';
   if (jid.endsWith('@g.us')) return 'group';
@@ -47,12 +73,12 @@ export function chatKind(jid, isGroup) {
  * never emit one: returns null when no valid key can be formed. A stored
  * (server-provided) key_json is used verbatim when it carries id+remoteJid.
  */
-export function buildMarkKey(row, chatJid, needsParticipant) {
+export function buildMarkKey(row: MarkKeyRow | null | undefined, chatJid: string, needsParticipant: boolean): StoredKey | null {
   if (!row) return null;
-  let k = null;
+  let k: StoredKey | null = null;
   if (row.key_json) {
     try {
-      const parsed = JSON.parse(row.key_json);
+      const parsed = JSON.parse(row.key_json) as StoredKey;
       if (parsed?.id && parsed?.remoteJid) k = parsed;
     } catch {
       k = null;
@@ -74,10 +100,10 @@ export function buildMarkKey(row, chatJid, needsParticipant) {
  * badge handling for list messages can be local-only — say so instead of
  * claiming the badge.
  */
-export function listAnchorNote(row) {
-  let remoteJid = null;
+export function listAnchorNote(row: { key_json?: string | null } | null | undefined): string | null {
+  let remoteJid: string | null = null;
   try {
-    remoteJid = row?.key_json ? JSON.parse(row.key_json)?.remoteJid : null;
+    remoteJid = row?.key_json ? (JSON.parse(row.key_json) as StoredKey)?.remoteJid ?? null : null;
   } catch {
     remoteJid = null;
   }

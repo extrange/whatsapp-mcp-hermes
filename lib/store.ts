@@ -1,8 +1,65 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { config } from './config.mjs';
-import { sanitizeFilename } from './render.mjs';
+import { config } from './config.js';
+import { sanitizeFilename } from './render.js';
+
+/** Row shapes (SQLite SELECT * results). */
+export interface ChatRow {
+  jid: string;
+  name: string | null;
+  is_group: number;
+  latest_ts: number;
+  last_marked_ts: number;
+  unread_count: number;
+  archived: number;
+  preview: string | null;
+}
+
+export interface MessageRow {
+  chat_jid: string;
+  id: string;
+  sender_jid: string | null;
+  sender_name: string | null;
+  from_me: number;
+  ts: number;
+  text: string | null;
+  msg_type: string | null;
+  media_path: string | null;
+  media_mime: string | null;
+  media_status: string | null;
+  edited: number;
+  deleted: number;
+  raw: string | null;
+  key_json: string | null;
+}
+
+export interface ContactRow {
+  jid: string;
+  name_saved: string | null;
+  name_push: string | null;
+  pn: string | null;
+  lid: string | null;
+  username: string | null;
+  verified_name: string | null;
+  updated_ts: number;
+}
+
+export interface OldestMessageRow {
+  id: string;
+  sender_jid: string | null;
+  from_me: number;
+  ts: number;
+}
+
+export interface StatsRow {
+  chats: number;
+  messages: number;
+  contacts: number;
+  lid_mappings: number;
+  oldest_ts: number | null;
+  newest_ts: number | null;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chats (
@@ -74,21 +131,21 @@ END;
 `;
 
 /** Additive migration for databases created before a column existed. */
-function migrate(db) {
-  const cols = db.prepare('PRAGMA table_info(chats)').all().map((c) => c.name);
+function migrate(db: Database.Database) {
+  const cols = (db.prepare('PRAGMA table_info(chats)').all() as Array<{ name: string }>).map((c) => c.name);
   if (!cols.includes('unread_count')) {
     db.exec('ALTER TABLE chats ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0');
   }
   if (!cols.includes('archived')) {
     db.exec('ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
   }
-  const msgCols = db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
+  const msgCols = (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name);
   if (!msgCols.includes('key_json')) {
     db.exec('ALTER TABLE messages ADD COLUMN key_json TEXT');
   }
 }
 
-export function normalizePn(v) {
+export function normalizePn(v: unknown): string | null {
   if (v == null) return null;
   const s = String(v).trim();
   if (!s) return null;
@@ -96,7 +153,7 @@ export function normalizePn(v) {
   return /^\d+$/.test(local) ? local : null;
 }
 
-function isGroupJid(jid) {
+function isGroupJid(jid: unknown): boolean {
   return typeof jid === 'string' && jid.endsWith('@g.us');
 }
 
@@ -112,7 +169,7 @@ function isGroupJid(jid) {
  * pre-existing case: the 31 Dec broadcast card, badge cleared by opening the
  * chat there).
  */
-function migrateListMessagesToSender(db, storeDir) {
+function migrateListMessagesToSender(db: Database.Database, storeDir: string) {
   const rows = db
     .prepare(
       `SELECT * FROM messages
@@ -120,7 +177,7 @@ function migrateListMessagesToSender(db, storeDir) {
          AND from_me = 0 AND sender_jid IS NOT NULL AND sender_jid != ''
          AND sender_jid != chat_jid`
     )
-    .all();
+    .all() as MessageRow[];
   if (!rows.length) return;
 
   const ins = db.prepare(
@@ -139,18 +196,22 @@ function migrateListMessagesToSender(db, storeDir) {
   const remaining = db.prepare('SELECT COUNT(*) n FROM messages WHERE chat_jid = ?');
   const dropListChat = db.prepare('DELETE FROM chats WHERE jid = ?');
 
-  const moveMedia = (m) => {
+  const moveMedia = (m: MessageRow): string | null => {
     if (!m.media_path || !m.media_status) return m.media_path; // only files actually on disk move
     const src = path.join(storeDir, m.media_path);
     if (!fs.existsSync(src)) return m.media_path;
     const ext = m.media_path.slice(m.media_path.lastIndexOf('.') + 1);
-    const dir = sanitizeFilename(m.sender_jid);
+    const dir = sanitizeFilename(m.sender_jid ?? m.chat_jid);
     const rel = `media/${dir}/${dir}__${sanitizeFilename(m.id)}.${ext}`;
     const dst = path.join(storeDir, rel);
     try {
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.renameSync(src, dst);
-      try { fs.rmdirSync(path.dirname(src)); } catch { /* non-fatal */ }
+      try {
+        fs.rmdirSync(path.dirname(src));
+      } catch {
+        /* non-fatal */
+      }
       return rel;
     } catch {
       return m.media_path; // keep the old path; the row still resolves
@@ -165,12 +226,12 @@ function migrateListMessagesToSender(db, storeDir) {
       touchTarget.run({ jid: m.sender_jid, ts: m.ts });
     }
     for (const srcJid of new Set(rows.map((m) => m.chat_jid))) {
-      if (remaining.get(srcJid).n === 0) dropListChat.run(srcJid);
+      if ((remaining.get(srcJid) as { n: number }).n === 0) dropListChat.run(srcJid);
     }
   })();
 }
 
-export function openStore(storeDir = config.store) {
+export function openStore(storeDir: string = config.store) {
   fs.mkdirSync(path.join(storeDir, 'media'), { recursive: true });
   const db = new Database(path.join(storeDir, 'messages.db'));
   db.pragma('journal_mode = WAL');
@@ -270,7 +331,23 @@ export function openStore(storeDir = config.store) {
      * Upsert a chat. `unreadCount`/`archived` are absolute values; pass
      * undefined/null to leave the current value untouched.
      */
-    upsertChat({ jid, name = '', isGroup = 0, latestTs = 0, preview = null, unreadCount, archived }) {
+    upsertChat({
+      jid,
+      name = '',
+      isGroup = 0,
+      latestTs = 0,
+      preview = null,
+      unreadCount,
+      archived,
+    }: {
+      jid: string;
+      name?: string;
+      isGroup?: number;
+      latestTs?: number;
+      preview?: string | null;
+      unreadCount?: number;
+      archived?: boolean;
+    }) {
       const setUnread = typeof unreadCount === 'number' && Number.isFinite(unreadCount) && unreadCount >= 0;
       const setArchived = typeof archived === 'boolean';
       stmts.upsertChat.run({
@@ -279,7 +356,7 @@ export function openStore(storeDir = config.store) {
         is_group: isGroup ? 1 : 0,
         latest_ts: latestTs,
         preview,
-        unread_count: setUnread ? Math.floor(unreadCount) : 0,
+        unread_count: setUnread ? Math.floor(unreadCount!) : 0,
         archived: setArchived ? (archived ? 1 : 0) : 0,
         set_unread: setUnread ? 1 : 0,
         set_archived: setArchived ? 1 : 0,
@@ -287,21 +364,21 @@ export function openStore(storeDir = config.store) {
     },
 
     /** True when this (chat, id) row is new (not a redelivery of a stored message). */
-    messageExists(chatJid, id) {
+    messageExists(chatJid: string, id: string): boolean {
       return !!stmts.messageExists.get(chatJid, id);
     },
 
-    upsertMessage(row) {
+    upsertMessage(row: MessageRow): void {
       stmts.upsertMessage.run({ ...row, key_json: row.key_json ?? null });
     },
 
     /** Newest message of a chat (for chat-level actions like markRead). */
-    latestMessage(chatJid) {
+    latestMessage(chatJid: string): Pick<MessageRow, 'id' | 'sender_jid' | 'sender_name' | 'from_me' | 'ts' | 'key_json'> | undefined {
       return db
         .prepare(
           'SELECT id, sender_jid, sender_name, from_me, ts, key_json FROM messages WHERE chat_jid = ? ORDER BY ts DESC LIMIT 1'
         )
-        .get(chatJid);
+        .get(chatJid) as Pick<MessageRow, 'id' | 'sender_jid' | 'sender_name' | 'from_me' | 'ts' | 'key_json'> | undefined;
     },
 
     /**
@@ -310,7 +387,9 @@ export function openStore(storeDir = config.store) {
      * Fallback anchor for group chats whose newest messages lost sender info
      * in history sync.
      */
-    newestAnchorableMessage(chatJid) {
+    newestAnchorableMessage(
+      chatJid: string
+    ): Pick<MessageRow, 'id' | 'sender_jid' | 'from_me' | 'ts' | 'key_json'> | undefined {
       return db
         .prepare(
           `SELECT id, sender_jid, from_me, ts, key_json FROM messages
@@ -318,11 +397,11 @@ export function openStore(storeDir = config.store) {
              AND (from_me = 1 OR (sender_jid IS NOT NULL AND sender_jid != chat_jid))
            ORDER BY ts DESC LIMIT 1`
         )
-        .get(chatJid);
+        .get(chatJid) as Pick<MessageRow, 'id' | 'sender_jid' | 'from_me' | 'ts' | 'key_json'> | undefined;
     },
 
     /** Advance the watermark WITHOUT touching the unread mirror. */
-    advanceWatermark(chatJid, ts) {
+    advanceWatermark(chatJid: string, ts: number): void {
       db.prepare('UPDATE chats SET last_marked_ts = MAX(last_marked_ts, ?) WHERE jid = ?').run(
         ts,
         chatJid
@@ -330,17 +409,25 @@ export function openStore(storeDir = config.store) {
     },
 
     /** Chat-level read mark: zero the unread mirror, advance the watermark. */
-    markChatRead(chatJid, ts) {
+    markChatRead(chatJid: string, ts: number): void {
       db.prepare(
         'UPDATE chats SET last_marked_ts = MAX(last_marked_ts, ?), unread_count = 0 WHERE jid = ?'
       ).run(ts, chatJid);
     },
 
-    incrementChatUnread(chatJid) {
+    incrementChatUnread(chatJid: string): void {
       stmts.incrementUnread.run(chatJid);
     },
 
-    upsertContact(rec) {
+    upsertContact(rec: {
+      jid: string;
+      nameSaved?: string | null;
+      namePush?: string | null;
+      pn?: string | null;
+      lid?: string | null;
+      username?: string | null;
+      verifiedName?: string | null;
+    }): void {
       stmts.upsertContact.run({
         jid: rec.jid,
         name_saved: rec.nameSaved || null,
@@ -362,41 +449,50 @@ export function openStore(storeDir = config.store) {
       }
     },
 
-    getContact(jid) {
+    getContact(jid: string | null | undefined): ContactRow | undefined {
       if (!jid) return undefined;
-      return db.prepare('SELECT * FROM contacts WHERE jid = ?').get(jid);
+      return db.prepare('SELECT * FROM contacts WHERE jid = ?').get(jid) as ContactRow | undefined;
     },
 
-    getContactByPn(pnDigits) {
+    getContactByPn(pnDigits: string | null | undefined): ContactRow | undefined {
       if (!pnDigits) return undefined;
       // Prefer the exact PN-form row: the pn COLUMN is also set on the LID
       // half of the pair, and row order would otherwise pick whichever was
       // inserted first.
       return (
-        db.prepare('SELECT * FROM contacts WHERE jid = ?').get(`${pnDigits}@s.whatsapp.net`) ??
-        db.prepare('SELECT * FROM contacts WHERE pn = ?').get(pnDigits)
+        (db.prepare('SELECT * FROM contacts WHERE jid = ?').get(`${pnDigits}@s.whatsapp.net`) as
+          | ContactRow
+          | undefined) ?? (db.prepare('SELECT * FROM contacts WHERE pn = ?').get(pnDigits) as ContactRow | undefined)
       );
     },
 
-    findContactsLike(query, limit = 10) {
+    findContactsLike(query: string, limit = 10): ContactRow[] {
       const like = `%${query}%`;
       return db
-        .prepare(`
+        .prepare(
+          `
           SELECT * FROM contacts
           WHERE name_saved LIKE ? OR name_push LIKE ? OR verified_name LIKE ?
              OR pn LIKE ? OR username LIKE ?
           ORDER BY updated_ts DESC LIMIT ?
-        `)
-        .all(like, like, like, like, like, limit);
+        `
+        )
+        .all(like, like, like, like, like, limit) as ContactRow[];
     },
 
-    getLidMapping(lid) {
-      return db.prepare('SELECT pn FROM lid_mappings WHERE lid = ?').get(lid)?.pn || null;
+    getLidMapping(lid: string): string | null {
+      return (
+        (db.prepare('SELECT pn FROM lid_mappings WHERE lid = ?').get(lid) as { pn: string } | undefined)?.pn || null
+      );
     },
 
-    getReverseLidMapping(pnDigits) {
+    getReverseLidMapping(pnDigits: string | null | undefined): string | null {
       if (!pnDigits) return null;
-      return db.prepare('SELECT lid FROM lid_mappings WHERE pn = ? LIMIT 1').get(pnDigits)?.lid || null;
+      return (
+        (db.prepare('SELECT lid FROM lid_mappings WHERE pn = ? LIMIT 1').get(pnDigits) as
+          | { lid: string }
+          | undefined)?.lid || null
+      );
     },
 
     /**
@@ -406,7 +502,7 @@ export function openStore(storeDir = config.store) {
      * hold a stale placeholder (e.g. a phone-number fallback written before
      * the sender contact existed). Groups keep their subject.
      */
-    chatDisplayName(jid) {
+    chatDisplayName(jid: string): string {
       const chat = this.getChat(jid);
       if (isGroupJid(jid) || chat?.is_group) {
         return chat?.name || jid;
@@ -425,14 +521,15 @@ export function openStore(storeDir = config.store) {
     },
 
     /** Resolve any JID/LID/phone to a contacts row (with LID↔PN cross-links). */
-    resolveContactRecord(jidOrQuery) {
+    resolveContactRecord(jidOrQuery: string | null | undefined): ContactRow | undefined {
       const q = String(jidOrQuery || '').trim();
       if (!q) return undefined;
       let contact = this.getContact(q);
       if (!contact && q.endsWith('@lid')) {
         const pn = this.getLidMapping(q);
         if (pn) contact = this.getContactByPn(pn);
-        if (!contact) contact = db.prepare('SELECT * FROM contacts WHERE lid = ?').get(q);
+        if (!contact)
+          contact = db.prepare('SELECT * FROM contacts WHERE lid = ?').get(q) as ContactRow | undefined;
       }
       if (!contact) {
         const pn = normalizePn(q);
@@ -454,9 +551,9 @@ export function openStore(storeDir = config.store) {
      * same person can have the saved name on one row and the push name on the
      * other. Display must see both.
      */
-    mergePairNames(contact, q) {
+    mergePairNames(contact: ContactRow | undefined, q: string): ContactRow | undefined {
       if (!contact) return contact;
-      let pairJid = null;
+      let pairJid: string | null = null;
       if (q.endsWith('@lid')) {
         const pn = this.getLidMapping(q) || contact.pn;
         if (pn) pairJid = `${pn}@s.whatsapp.net`;
@@ -477,7 +574,7 @@ export function openStore(storeDir = config.store) {
     },
 
     /** Best display name for a message sender. */
-    senderDisplayName(row) {
+    senderDisplayName(row: Pick<MessageRow, 'from_me' | 'sender_jid' | 'sender_name'>): string {
       if (row.from_me) return 'me';
       const contact = this.resolveContactRecord(row.sender_jid);
       const pn = normalizePn(row.sender_jid);
@@ -492,29 +589,39 @@ export function openStore(storeDir = config.store) {
       );
     },
 
-    getChat(jid) {
-      return stmts.getChat.get(jid);
+    getChat(jid: string): ChatRow | undefined {
+      return stmts.getChat.get(jid) as ChatRow | undefined;
     },
 
-    setMedia(chatJid, id, mediaPath, status) {
+    setMedia(chatJid: string, id: string, mediaPath: string | null, status: string | null): void {
       stmts.setMedia.run(mediaPath, status, chatJid, id);
     },
 
-    setEditText(chatJid, id, text) {
+    setEditText(chatJid: string, id: string, text: string): void {
       stmts.setEditText.run(text, chatJid, id);
     },
 
-    setDeleted(chatJid, id) {
+    setDeleted(chatJid: string, id: string): void {
       stmts.setDeleted.run(chatJid, id);
     },
 
-    oldestMessage(chatJid) {
-      return stmts.oldestMessage.get(chatJid);
+    oldestMessage(chatJid: string): OldestMessageRow | undefined {
+      return stmts.oldestMessage.get(chatJid) as OldestMessageRow | undefined;
     },
 
-    listChats({ query, limit = 30, unreadOnly = false, includeArchived = false }) {
+    listChats({
+      query,
+      limit = 30,
+      unreadOnly = false,
+      includeArchived = false,
+    }: {
+      query?: string;
+      limit?: number;
+      unreadOnly?: boolean;
+      includeArchived?: boolean;
+    }): ChatRow[] {
       let sql = 'SELECT * FROM chats WHERE 1=1';
-      const args = [];
+      const args: Array<string | number> = [];
       if (query) {
         sql += ' AND (name LIKE ? OR jid LIKE ?)';
         const like = `%${query}%`;
@@ -524,12 +631,24 @@ export function openStore(storeDir = config.store) {
       if (!includeArchived) sql += ' AND archived = 0';
       sql += ' ORDER BY latest_ts DESC LIMIT ?';
       args.push(limit);
-      return db.prepare(sql).all(...args);
+      return db.prepare(sql).all(...args) as ChatRow[];
     },
 
-    listMessages({ chatJid, limit = 50, beforeTs, afterTs, order = 'desc' }) {
+    listMessages({
+      chatJid,
+      limit = 50,
+      beforeTs,
+      afterTs,
+      order = 'desc',
+    }: {
+      chatJid: string;
+      limit?: number;
+      beforeTs?: number;
+      afterTs?: number;
+      order?: string;
+    }): MessageRow[] {
       let sql = 'SELECT * FROM messages WHERE chat_jid = ?';
-      const args = [chatJid];
+      const args: Array<string | number> = [chatJid];
       if (beforeTs) {
         sql += ' AND ts < ?';
         args.push(beforeTs);
@@ -540,28 +659,40 @@ export function openStore(storeDir = config.store) {
       }
       sql += ` ORDER BY ts ${order === 'asc' ? 'ASC' : 'DESC'} LIMIT ?`;
       args.push(limit + 1); // +1 so the caller can detect has_more
-      return db.prepare(sql).all(...args);
+      return db.prepare(sql).all(...args) as MessageRow[];
     },
 
-    countMessages(chatJid) {
-      return db.prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_jid = ?').get(chatJid).n;
+    countMessages(chatJid: string): number {
+      return (db.prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_jid = ?').get(chatJid) as { n: number }).n;
     },
 
     /** FTS5 search; falls back to substring LIKE when the query is not valid FTS syntax. */
-    searchMessages({ query, chatJid, limit = 20, afterTs, beforeTs }) {
+    searchMessages({
+      query,
+      chatJid,
+      limit = 20,
+      afterTs,
+      beforeTs,
+    }: {
+      query: string;
+      chatJid?: string;
+      limit?: number;
+      afterTs?: number;
+      beforeTs?: number;
+    }): { rows: MessageRow[]; matched: 'fts' | 'like' } {
       const tokens = query
         .split(/\s+/)
         .map((t) => t.replace(/"/g, ''))
         .filter(Boolean);
-      let rows;
-      let matched = 'fts';
+      let rows: MessageRow[] = [];
+      let matched: 'fts' | 'like' = 'fts';
       try {
         const ftsQuery = tokens.map((t) => `"${t}"*`).join(' AND ');
         let sql = `
           SELECT m.* FROM messages m
           WHERE m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)
         `;
-        const args = [ftsQuery];
+        const args: Array<string | number> = [ftsQuery];
         if (chatJid) {
           sql += ' AND m.chat_jid = ?';
           args.push(chatJid);
@@ -576,11 +707,11 @@ export function openStore(storeDir = config.store) {
         }
         sql += ' ORDER BY m.ts DESC LIMIT ?';
         args.push(limit);
-        rows = db.prepare(sql).all(...args);
+        rows = db.prepare(sql).all(...args) as MessageRow[];
       } catch {
         matched = 'like';
         let sql = 'SELECT * FROM messages WHERE text LIKE ?';
-        const args = [`%${query}%`];
+        const args: Array<string | number> = [`%${query}%`];
         if (chatJid) {
           sql += ' AND chat_jid = ?';
           args.push(chatJid);
@@ -595,21 +726,21 @@ export function openStore(storeDir = config.store) {
         }
         sql += ' ORDER BY ts DESC LIMIT ?';
         args.push(limit);
-        rows = db.prepare(sql).all(...args);
+        rows = db.prepare(sql).all(...args) as MessageRow[];
       }
       return { rows, matched };
     },
 
-    messageById(id) {
-      return stmts.messageById.get(id);
+    messageById(id: string): MessageRow | undefined {
+      return stmts.messageById.get(id) as MessageRow | undefined;
     },
 
-    lastInbound() {
-      return stmts.lastInboundTs.get().ts || 0;
+    lastInbound(): number {
+      return (stmts.lastInboundTs.get() as { ts: number | null } | undefined)?.ts || 0;
     },
 
-    stats() {
-      return stmts.stats.get();
+    stats(): StatsRow {
+      return stmts.stats.get() as StatsRow;
     },
 
     /**
@@ -624,7 +755,7 @@ export function openStore(storeDir = config.store) {
           WHERE sender_name IS NOT NULL AND from_me = 0
           GROUP BY sender_jid
         `)
-        .all();
+        .all() as Array<{ sender_jid: string | null; sender_name: string | null }>;
       for (const s of senders) {
         if (s.sender_jid) this.upsertContact({ jid: s.sender_jid, namePush: s.sender_name });
       }
@@ -635,7 +766,7 @@ export function openStore(storeDir = config.store) {
       // available, chatDisplayName returns the same string and nothing moves.
       const unnamed = db
         .prepare("SELECT jid, is_group, name FROM chats WHERE name IS NULL OR name = '' OR name GLOB '+*'")
-        .all();
+        .all() as Array<{ jid: string; is_group: number; name: string | null }>;
       for (const c of unnamed) {
         if (isGroupJid(c.jid) || c.is_group) continue;
         const name = this.chatDisplayName(c.jid);
@@ -648,7 +779,10 @@ export function openStore(storeDir = config.store) {
       // on the pair's other JID row (chat keyed by LID, phone saved the name
       // against the phone number), so resolve through the pair-aware record.
       let savedAligned = 0;
-      for (const c of db.prepare('SELECT jid, name FROM chats WHERE is_group = 0').all()) {
+      for (const c of db.prepare('SELECT jid, name FROM chats WHERE is_group = 0').all() as Array<{
+        jid: string;
+        name: string | null;
+      }>) {
         const contact = this.resolveContactRecord(c.jid);
         if (contact?.name_saved && contact.name_saved !== c.name) {
           db.prepare('UPDATE chats SET name = ? WHERE jid = ?').run(contact.name_saved, c.jid);
@@ -658,7 +792,7 @@ export function openStore(storeDir = config.store) {
       return { senders: senders.length, unnamedChats: unnamed.length, savedAligned };
     },
 
-    close() {
+    close(): void {
       db.close();
     },
   };

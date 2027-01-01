@@ -9,30 +9,34 @@ import {
   isJidGroup,
   jidNormalizedUser,
 } from 'baileys';
-import { config } from './config.mjs';
+import type { WASocket, WAMessage, BaileysEventMap, ChatModification } from 'baileys';
+import { config } from './config.js';
 import {
   isBroadcastListJid,
   listMessageStoreJid,
   isUnmarkableJid,
   buildMarkKey,
   listAnchorNote,
-} from './jids.mjs';
+} from './jids.js';
 import {
   parseContent,
   mediaLength,
-  isMediaMessage,
   toSeconds,
   extForMime,
   sanitizeFilename,
   formatTs,
-  phoneFromJid,
-} from './render.mjs';
-import { appendAudit } from './audit.mjs';
+} from './render.js';
+import type { RawMessage } from './render.js';
+import { appendAudit } from './audit.js';
+import type { MessageRow } from './store.js';
+import type { openStore } from './store.js';
 
-const log = (...args) => console.log(new Date().toISOString(), 'wa-archive:', ...args);
-const warn = (...args) => console.warn(new Date().toISOString(), 'wa-archive WARN:', ...args);
+type Store = ReturnType<typeof openStore>;
 
-function safeJson(v) {
+const log = (...args: unknown[]) => console.log(new Date().toISOString(), 'wa-archive:', ...args);
+const warn = (...args: unknown[]) => console.warn(new Date().toISOString(), 'wa-archive WARN:', ...args);
+
+function safeJson(v: unknown): string | null {
   try {
     return v == null ? null : JSON.stringify(v);
   } catch {
@@ -41,22 +45,64 @@ function safeJson(v) {
 }
 
 /** Store-relative media path (mirrored read-only into the hermes container at /wa-media). */
-function mediaRelPath(chatJid, id, mime) {
+function mediaRelPath(chatJid: string, id: string, mime: string | null): string {
   const chatDir = sanitizeFilename(chatJid);
   return path.posix.join('media', chatDir, `${chatDir}__${sanitizeFilename(id)}.${extForMime(mime)}`);
 }
 
 // Baileys' proto bundle nests these enums under parent messages — there is no
 // top-level proto.ProtocolMessage (verified empirically against 7.3.1).
-const REVOKE_PM_TYPE = proto.Message?.ProtocolMessage?.Type?.REVOKE ?? 0;
-const REVOKE_STUB_TYPE = proto.WebMessageInfo?.StubType?.REVOKE;
+const REVOKE_PM_TYPE: number = proto.Message?.ProtocolMessage?.Type?.REVOKE ?? 0;
+const REVOKE_STUB_TYPE: number | undefined = proto.WebMessageInfo?.StubType?.REVOKE;
+
+/** A message as delivered by messages.upsert / history sync. */
+type InboundMessage = WAMessage;
+
+interface PendingHistoryEntry {
+  requestId: string;
+  beforeTs: number;
+  startedAt: number;
+  note?: string;
+  resolvedAt?: number;
+  added?: number;
+}
+
+interface ArchiveState {
+  connection: string;
+  qrPending: boolean;
+  pairingCodeSent: boolean;
+  pairedJid: string | null;
+  lastDisconnect: { at: number; code: number | string } | null;
+  lastUpsertError: { at: number; message: string } | null;
+  lastInboundTs: number;
+  receivedPendingNotifications: boolean;
+  watchdogTriggers: number;
+  lastWatchdogTs: number;
+  pendingHistory: Map<string, PendingHistoryEntry>;
+  startedAt: number;
+  sock: WASocket | null;
+  lastProgressLogged: number;
+}
+
+interface MediaJob {
+  msg: InboundMessage;
+  chatJid: string;
+  id: string;
+  mime: string | null;
+}
+
+/** Baileys' DisconnectReason error carries the wire code on .output. */
+interface WireError {
+  output?: { statusCode?: number; payload?: { message?: string } };
+  message?: string;
+}
 
 /**
  * Start the WhatsApp archiver daemon. Returns a handle with control/read
  * functions used by the MCP layer.
  */
-export function startArchive({ store }) {
-  const state = {
+export function startArchive({ store }: { store: Store }) {
+  const state: ArchiveState = {
     connection: 'init',
     qrPending: false,
     pairingCodeSent: false,
@@ -74,16 +120,18 @@ export function startArchive({ store }) {
   };
 
   // ---- media download queue (concurrency 2) -------------------------------
-  const mediaQueue = [];
+  const mediaQueue: MediaJob[] = [];
   let mediaInFlight = 0;
   const MEDIA_CONCURRENCY = 2;
 
   function pumpMedia() {
     while (mediaInFlight < MEDIA_CONCURRENCY && mediaQueue.length > 0) {
-      const job = mediaQueue.shift();
+      const job = mediaQueue.shift()!;
       mediaInFlight++;
       downloadMedia(job)
-        .catch((err) => warn(`media download failed for ${job.chatJid}/${job.id}: ${err.message}`))
+        .catch((err: unknown) =>
+          warn(`media download failed for ${job.chatJid}/${job.id}: ${err instanceof Error ? err.message : err}`)
+        )
         .finally(() => {
           mediaInFlight--;
           pumpMedia();
@@ -91,7 +139,7 @@ export function startArchive({ store }) {
     }
   }
 
-  function downloadMedia(job) {
+  async function downloadMedia(job: MediaJob): Promise<void> {
     const { msg, chatJid, id, mime } = job;
     const maxBytes = config.mediaMaxMb * 1024 * 1024;
     const known = mediaLength(msg);
@@ -100,9 +148,13 @@ export function startArchive({ store }) {
       log(`media skipped (too large: ${known} bytes): ${chatJid}/${id}`);
       return;
     }
+    // The socket can go away between enqueue and download (reconnect); leave
+    // the row pending rather than crashing the pump.
+    if (!state.sock) return;
     // 'buffer' matters: without it Baileys returns a stream, not a Buffer.
+    // The empty options object is what Baileys fills with its socket defaults.
     return state.sock
-      .downloadMediaMessage(msg, 'buffer')
+      .downloadMediaMessage(msg as unknown as WAMessage, 'buffer', {})
       .then((buf) => {
         if (!buf || !buf.length) throw new Error('empty buffer');
         if (buf.length > maxBytes) {
@@ -117,14 +169,14 @@ export function startArchive({ store }) {
       });
   }
 
-  function enqueueMedia(msg, chatJid, id, mime) {
+  function enqueueMedia(msg: InboundMessage, chatJid: string, id: string, mime: string | null) {
     store.setMedia(chatJid, id, null, 'pending');
     mediaQueue.push({ msg, chatJid, id, mime });
     pumpMedia();
   }
 
   // ---- message handling ----------------------------------------------------
-  function handleUpsert({ messages, type }) {
+  function handleUpsert({ messages, type }: BaileysEventMap['messages.upsert']) {
     for (const msg of messages) {
       try {
         const chatJid = msg.key?.remoteJid;
@@ -208,13 +260,18 @@ export function startArchive({ store }) {
           log(`backfilled ${messages.length} message(s) (${type}) for ${chatJid}`);
         }
       } catch (err) {
-        state.lastUpsertError = { at: Date.now(), message: String(err.message).slice(0, 300) };
-        warn(`messages.upsert handling error: ${err.message}`);
+        state.lastUpsertError = {
+          at: Date.now(),
+          message: String(err instanceof Error ? err.message : err).slice(0, 300),
+        };
+        warn(`messages.upsert handling error: ${err instanceof Error ? err.message : err}`);
       }
     }
   }
 
-  function handleHistorySet(ev) {
+  type HistorySetEvent = BaileysEventMap['messaging-history.set'] & { peerDataRequestSessionId?: string | null };
+
+  function handleHistorySet(ev: HistorySetEvent) {
     const {
       chats = [],
       messages = [],
@@ -274,10 +331,13 @@ export function startArchive({ store }) {
         }
         count++;
       } catch (err) {
-        warn(`history message handling error: ${err.message}`);
+        warn(`history message handling error: ${err instanceof Error ? err.message : err}`);
       }
     }
-    const syncName = syncType != null ? proto.HistorySync?.HistorySyncType?.[syncType] ?? syncType : 'on-demand';
+    const syncName =
+      syncType != null
+        ? (proto.HistorySync?.HistorySyncType as Record<number, string> | undefined)?.[syncType as number] ?? syncType
+        : 'on-demand';
     if (typeof progress === 'number' && progress !== state.lastProgressLogged) {
       if (progress % 25 === 0 || progress === 100) {
         state.lastProgressLogged = progress;
@@ -289,7 +349,7 @@ export function startArchive({ store }) {
 
     // Resolve any pending on-demand request answered by this chunk.
     if (peerDataRequestSessionId != null) {
-      for (const [chatJid, pending] of state.pendingHistory) {
+      for (const [, pending] of state.pendingHistory) {
         if (pending.requestId === peerDataRequestSessionId) {
           pending.resolvedAt = Date.now();
           pending.added = count;
@@ -298,8 +358,14 @@ export function startArchive({ store }) {
     }
   }
 
-  function handleMessagesUpdate(updates) {
-    for (const { key, update } of updates || []) {
+  function handleMessagesUpdate(updates: unknown) {
+    const list = Array.isArray(updates)
+      ? (updates as Array<{
+          key?: { remoteJid?: string; id?: string } | null;
+          update?: { message?: { editedMessage?: { message?: RawMessage['message'] } } };
+        }>)
+      : [];
+    for (const { key, update } of list) {
       try {
         const chatJid = key?.remoteJid;
         if (!chatJid || !key?.id) continue;
@@ -309,7 +375,7 @@ export function startArchive({ store }) {
           if (text) store.setEditText(chatJid, key.id, text);
         }
       } catch (err) {
-        warn(`messages.update handling error: ${err.message}`);
+        warn(`messages.update handling error: ${err instanceof Error ? err.message : err}`);
       }
     }
   }
@@ -320,8 +386,18 @@ export function startArchive({ store }) {
    * "unknown", which store.upsertChat ignores (negative) — we simply don't pass
    * them through in that case.
    */
-  function applyChatUpdates(ev) {
-    const chats = Array.isArray(ev) ? ev : ev?.chats;
+  interface ChatSeed {
+    id?: string;
+    name?: string;
+    unreadCount?: number;
+    archive?: boolean;
+    archived?: boolean;
+  }
+
+  function applyChatUpdates(ev: unknown) {
+    const chats = (Array.isArray(ev) ? ev : (ev as { chats?: unknown } | null | undefined)?.chats) as
+      | ChatSeed[]
+      | undefined;
     if (!Array.isArray(chats)) return;
     for (const c of chats) {
       const jid = c.id;
@@ -339,10 +415,22 @@ export function startArchive({ store }) {
   }
 
   /** contacts.upsert / contacts.update payloads (and history-sync contacts[]). */
-  function applyContacts(ev) {
-    const contacts = Array.isArray(ev) ? ev : ev?.contacts;
-    if (!Array.isArray(contacts)) return;
-    for (const c of contacts) {
+  function applyContacts(ev: unknown) {
+    const raw = Array.isArray(ev) ? ev : (ev as { contacts?: unknown } | null | undefined)?.contacts;
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      const c = item as {
+        id?: string;
+        jid?: string;
+        name?: string;
+        notify?: string;
+        phoneNumber?: string;
+        pn?: string;
+        lid?: string;
+        username?: string;
+        verifiedName?: string;
+        verified_name?: string;
+      };
       const jid = c.id || c.jid;
       if (!jid) continue;
       store.upsertContact({
@@ -358,13 +446,20 @@ export function startArchive({ store }) {
   }
 
   /** lid-mapping.update payloads ({lid, pn}) and history-sync lidPnMappings. */
-  function applyLidMappings(ev) {
+  function applyLidMappings(ev: unknown) {
     if (!ev) return;
-    const entries = Array.isArray(ev)
-      ? ev
-      : ev.lid
-        ? [ev]
-        : Object.entries(ev).map(([lid, pn]) => ({ lid, pn }));
+    interface LidEntry {
+      lid?: string;
+      lidJid?: string;
+      pn?: string;
+      pnJid?: string;
+      phoneNumber?: string;
+    }
+    const entries: LidEntry[] = Array.isArray(ev)
+      ? (ev as LidEntry[])
+      : 'lid' in (ev as object)
+        ? [ev as LidEntry]
+        : Object.entries(ev as Record<string, unknown>).map(([lid, pn]) => ({ lid, pn: pn as string }));
     let n = 0;
     for (const m of entries) {
       if (!m) continue;
@@ -379,7 +474,7 @@ export function startArchive({ store }) {
   }
 
   // ---- QR / pairing ----------------------------------------------------------
-  async function emitQr(qr) {
+  async function emitQr(qr: string) {
     state.qrPending = true;
     log('QR code received — scan with WhatsApp (Settings → Linked Devices → Link a device)');
     try {
@@ -389,7 +484,7 @@ export function startArchive({ store }) {
       await QRCode.toFile(config.qrPngPath, qr, { width: 512, margin: 2 });
       log(`QR written to ${config.qrPngPath}`);
     } catch (err) {
-      warn(`failed to write qr.png: ${err.message}`);
+      warn(`failed to write qr.png: ${err instanceof Error ? err.message : err}`);
     }
   }
 
@@ -409,13 +504,13 @@ export function startArchive({ store }) {
       state.pairingCodeSent = true;
       log(`PAIRING CODE for +${phone}: ${code} (WhatsApp → Linked devices → Link with phone number)`);
     } catch (err) {
-      warn(`pairing code request failed: ${err.message}`);
+      warn(`pairing code request failed: ${err instanceof Error ? err.message : err}`);
     }
   }
 
   // ---- connection -------------------------------------------------------------
   let connecting = false;
-  let reconnectTimer = null;
+  let reconnectTimer: NodeJS.Timeout | null = null;
 
   /**
    * Baileys internally reconnects on transient drops, but gives up when the QR
@@ -423,7 +518,7 @@ export function startArchive({ store }) {
    * fatal closes. Recreate the socket then, so a scannable QR always exists.
    * The 10s delay + 'close' guard avoids racing Baileys' own reconnect logic.
    */
-  function scheduleReconnect(reason) {
+  function scheduleReconnect(reason: string | number) {
     if (reconnectTimer) return;
     log(`socket closed (${reason}) — reconnecting in 10s unless Baileys recovers first`);
     reconnectTimer = setTimeout(async () => {
@@ -447,14 +542,14 @@ export function startArchive({ store }) {
 
   async function connectInner() {
     if (state.sock) {
-      try { state.sock.end(); } catch { /* non-fatal */ }
+      try { state.sock.end(undefined); } catch { /* non-fatal */ }
       state.sock = null;
     }
     fs.mkdirSync(config.authDir, { recursive: true });
     try { fs.chmodSync(config.authDir, 0o700); } catch { /* non-fatal */ }
     const { state: authState, saveCreds } = await useMultiFileAuthState(config.authDir);
 
-    let traceLogger;
+    let traceLogger: import('pino').Logger | undefined;
     if (config.baileysTrace) {
       const { default: pino } = await import('pino');
       traceLogger = pino({ level: 'trace' });
@@ -473,11 +568,12 @@ export function startArchive({ store }) {
 
     sock.ev.process(async (events) => {
       if (config.debugEvents.length) {
-        for (const key of Object.keys(events)) {
+        const evMap = events as Record<string, unknown>;
+        for (const key of Object.keys(evMap)) {
           if (config.debugEvents.includes(key)) {
             let s;
             try {
-              s = JSON.stringify(events[key]);
+              s = JSON.stringify(evMap[key]);
             } catch {
               s = '[unserializable]';
             }
@@ -499,7 +595,9 @@ export function startArchive({ store }) {
             state.pairingCodeSent = false;
           }
           if (update.connection === 'close') {
-            scheduleReconnect(update.lastDisconnect?.error?.output?.statusCode ?? 'closed');
+            scheduleReconnect(
+              (update.lastDisconnect?.error as WireError | undefined)?.output?.statusCode ?? 'closed'
+            );
           }
           if (update.connection === 'open') {
             clearQr();
@@ -515,7 +613,7 @@ export function startArchive({ store }) {
           log('offline backlog delivery complete');
         }
         if (update.lastDisconnect?.error) {
-          const err = update.lastDisconnect.error;
+          const err = update.lastDisconnect.error as WireError;
           const code = err?.output?.statusCode;
           state.lastDisconnect = { at: Date.now(), code: code ?? String(err).slice(0, 200) };
           if (code === 401 || code === 419) {
@@ -531,7 +629,9 @@ export function startArchive({ store }) {
       if (events['messages.update']) handleMessagesUpdate(events['messages.update']);
       if (events['chats.upsert']) applyChatUpdates(events['chats.upsert']);
       if (events['chats.update']) applyChatUpdates(events['chats.update']);
-      if (events['chats.set']) applyChatUpdates(events['chats.set']);
+      // 'chats.set' is emitted at runtime but missing from Baileys' event map.
+      const chatsSet = (events as Record<string, unknown>)['chats.set'];
+      if (chatsSet) applyChatUpdates(chatsSet);
       if (events['contacts.upsert']) applyContacts(events['contacts.upsert']);
       if (events['contacts.update']) applyContacts(events['contacts.update']);
       if (events['lid-mapping.update']) applyLidMappings(events['lid-mapping.update']);
@@ -556,7 +656,7 @@ export function startArchive({ store }) {
       );
       state.sock?.ws?.close();
     } catch (err) {
-      warn(`watchdog error: ${err.message}`);
+      warn(`watchdog error: ${err instanceof Error ? err.message : err}`);
     }
   }, 3600_000);
   watchdogTimer.unref?.();
@@ -593,7 +693,7 @@ export function startArchive({ store }) {
       };
     },
 
-    async requestHistory(chatJid, count = 50) {
+    async requestHistory(chatJid: string, count = 50) {
       const chat = store.getChat(chatJid);
       if (!chat) throw new Error(`unknown chat: ${chatJid}`);
       const existing = state.pendingHistory.get(chatJid);
@@ -602,7 +702,8 @@ export function startArchive({ store }) {
       }
       const oldest = store.oldestMessage(chatJid);
       if (!oldest) throw new Error('chat has no stored messages to anchor a history request');
-      if (typeof state.sock?.fetchMessageHistory !== 'function') {
+      const sock = state.sock;
+      if (!sock || typeof sock.fetchMessageHistory !== 'function') {
         throw new Error('this Baileys build does not expose fetchMessageHistory');
       }
       const key = {
@@ -611,22 +712,24 @@ export function startArchive({ store }) {
         fromMe: !!oldest.from_me,
         ...(chat.is_group && oldest.sender_jid ? { participant: oldest.sender_jid } : {}),
       };
-      const requestId = await state.sock.fetchMessageHistory(count, key, oldest.ts * 1000);
+      const requestId = await sock.fetchMessageHistory(count, key, oldest.ts * 1000);
       if (requestId == null) {
         return {
           requested: false,
           note: 'phone did not acknowledge the request — is it online?',
         };
       }
-      const pending = { requestId, beforeTs: oldest.ts, startedAt: Date.now() };
+      const pending: PendingHistoryEntry = { requestId, beforeTs: oldest.ts, startedAt: Date.now() };
       state.pendingHistory.set(chatJid, pending);
       // Wait up to 25s for the ON_DEMAND chunk to land.
       const deadline = Date.now() + 25_000;
       let added = 0;
       while (Date.now() < deadline) {
-        added = store.db
-          .prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_jid = ? AND ts < ?')
-          .get(chatJid, pending.beforeTs).n;
+        added = (
+          store.db
+            .prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_jid = ? AND ts < ?')
+            .get(chatJid, pending.beforeTs) as { n: number }
+        ).n;
         if (added > 0) break;
         await new Promise((r) => setTimeout(r, 1000));
       }
@@ -646,26 +749,24 @@ export function startArchive({ store }) {
       };
     },
 
-
-
     /**
      * On-demand media fetch: pull a message's file from the CDN the first time
      * it is asked for (history media is never auto-downloaded). Reconstructs
      * the message from stored raw+key; expired CDN links fail with a reason.
      */
-    async fetchMedia(row) {
+    async fetchMedia(row: MessageRow): Promise<{ ok: false; reason: string } | { ok: true; media_path: string }> {
       if (!row.media_mime) return { ok: false, reason: 'message carries no media' };
       const rel = mediaRelPath(row.chat_jid, row.id, row.media_mime);
       const abs = path.join(config.store, rel);
       if (fs.existsSync(abs)) return { ok: true, media_path: rel };
-      let content;
+      let content: Record<string, unknown> | null;
       try {
         content = JSON.parse(row.raw || 'null');
       } catch {
         content = null;
       }
       if (!content) return { ok: false, reason: 'no stored message content to fetch from' };
-      let key = null;
+      let key: { remoteJid: string; id: string; fromMe: boolean; participant?: string } | null = null;
       if (row.key_json) {
         try {
           key = JSON.parse(row.key_json);
@@ -683,7 +784,7 @@ export function startArchive({ store }) {
       const msg = { key, message: content, messageTimestamp: row.ts };
       const maxBytes = config.mediaMaxMb * 1024 * 1024;
       try {
-        const buf = await state.sock.downloadMediaMessage(msg, 'buffer');
+        const buf = await state.sock!.downloadMediaMessage(msg as unknown as WAMessage, 'buffer', {});
         if (!buf || !buf.length) throw new Error('empty download');
         if (buf.length > maxBytes) {
           store.setMedia(row.chat_jid, row.id, null, 'skipped');
@@ -696,15 +797,18 @@ export function startArchive({ store }) {
         return { ok: true, media_path: rel };
       } catch (err) {
         store.setMedia(row.chat_jid, row.id, null, 'failed');
-        const status = err?.output?.statusCode ?? err?.status;
+        const status = (err as { output?: { statusCode?: number }; status?: number })?.output?.statusCode
+          ?? (err as { status?: number })?.status;
         const reason = status
           ? `CDN refused the fetch (HTTP ${status}) — the media link has most likely expired`
-          : err.message;
+          : err instanceof Error
+            ? err.message
+            : String(err);
         return { ok: false, reason };
       }
     },
 
-    async markRead(chatJid) {
+    async markRead(chatJid: string) {
       if (isUnmarkableJid(chatJid)) {
         throw new Error('statuses and newsletters are not supported by mark_read');
       }
@@ -717,7 +821,7 @@ export function startArchive({ store }) {
       // carries a participant.
       const isBroadcastList = isBroadcastListJid(chatJid);
       const needsParticipant = isGroup || isBroadcastList;
-      const notes = [];
+      const notes: string[] = [];
 
       // Chat-level unread mark (app state) — the same mechanism as the phone's
       // own "Mark as read" menu action. It clears the badge on Nicholas'
@@ -726,8 +830,8 @@ export function startArchive({ store }) {
       // that synced history often lacks, and changed nothing observable).
       let badge = false;
       const latest = store.latestMessage(chatJid);
-      let key = null;
-      let anchor = latest;
+      let key: ReturnType<typeof buildMarkKey> = null;
+      let anchor: Pick<MessageRow, 'id' | 'sender_jid' | 'from_me' | 'ts' | 'key_json'> | undefined = latest;
       let usedFallback = false;
       key = buildMarkKey(latest, chatJid, needsParticipant);
       if (!key && latest) {
@@ -742,25 +846,26 @@ export function startArchive({ store }) {
           usedFallback = true;
         }
       }
+      const sock = state.sock;
       if (!latest) {
         notes.push('no messages stored for this chat — cannot mark it read');
-      } else if (key && typeof state.sock.chatModify === 'function') {
+      } else if (key && sock && typeof sock.chatModify === 'function') {
         try {
-          await state.sock.chatModify(
-            { markRead: true, lastMessages: [{ key, messageTimestamp: anchor.ts }] },
+          await sock.chatModify(
+            { markRead: true, lastMessages: [{ key, messageTimestamp: anchor?.ts }] } as ChatModification,
             chatJid
           );
           badge = true;
           if (usedFallback) {
-            store.advanceWatermark(chatJid, anchor.ts);
+            store.advanceWatermark(chatJid, anchor!.ts);
             notes.push(
-              `latest message lacks sender info — used fallback anchor from ${formatTs(anchor.ts)}; the phone may still show newer messages as unread`
+              `latest message lacks sender info — used fallback anchor from ${formatTs(anchor!.ts)}; the phone may still show newer messages as unread`
             );
           } else {
             store.markChatRead(chatJid, latest.ts);
           }
         } catch (err) {
-          notes.push(`chat-level mark failed: ${err.message}`);
+          notes.push(`chat-level mark failed: ${err instanceof Error ? err.message : err}`);
         }
       } else if (!key) {
         notes.push(
@@ -795,7 +900,7 @@ export function startArchive({ store }) {
       clearInterval(watchdogTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       try {
-        await state.sock?.end();
+        await state.sock?.end(undefined);
       } catch { /* non-fatal */ }
     },
   };
@@ -806,7 +911,7 @@ export function startArchive({ store }) {
     `backfill: ${bf.senders} sender pushNames considered, ${bf.unnamedChats} chat names refreshed, ${bf.savedAligned} aligned to saved contact names`
   );
 
-  connect().catch((err) => {
+  connect().catch((err: unknown) => {
     // Baileys reconnects internally; a hard failure here means config/auth issues.
     console.error('wa-archive: initial connection failed:', err);
   });

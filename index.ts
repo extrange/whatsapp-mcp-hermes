@@ -1,11 +1,13 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { config, validateConfig } from './lib/config.mjs';
-import { openStore } from './lib/store.mjs';
-import { startArchive } from './lib/whatsapp.mjs';
-import { handleMcpRequest } from './lib/mcp.mjs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
+import { config, validateConfig } from './lib/config.js';
+import { openStore } from './lib/store.js';
+import { startArchive } from './lib/whatsapp.js';
+import { handleMcpRequest } from './lib/mcp.js';
 
-const log = (...args) => console.log(new Date().toISOString(), 'wa-archive:', ...args);
+const log = (...args: unknown[]) => console.log(new Date().toISOString(), 'wa-archive:', ...args);
 
 validateConfig();
 
@@ -13,7 +15,7 @@ const store = openStore();
 const wa = startArchive({ store });
 const deps = { store, wa };
 
-function authorized(req) {
+function authorized(req: IncomingMessage): boolean {
   const header = req.headers.authorization || '';
   const [scheme, token] = header.split(' ');
   if (scheme !== 'Bearer' || !token) return false;
@@ -22,10 +24,10 @@ function authorized(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function readBody(req) {
+function readBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve(undefined);
@@ -39,7 +41,7 @@ function readBody(req) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
   const url = (req.url || '').split('?')[0];
 
   // Unauthenticated health endpoint (container-internal only; no Traefik).
@@ -77,11 +79,11 @@ const server = http.createServer(async (req, res) => {
     if (!res.headersSent) {
       res.writeHead(400, { 'content-type': 'application/json' });
     }
-    res.end(JSON.stringify({ error: err.message || 'bad request' }));
+    res.end(JSON.stringify({ error: err instanceof Error ? err.message || 'bad request' : 'bad request' }));
   }
 });
 
-server.on('clientError', (err, socket) => {
+server.on('clientError', (_err: unknown, socket: Socket) => {
   if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
 });
 
@@ -90,7 +92,7 @@ server.listen(config.port, () => {
 });
 
 let shuttingDown = false;
-async function shutdown(signal) {
+async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   log(`${signal} received — shutting down`);
@@ -101,6 +103,6 @@ async function shutdown(signal) {
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('unhandledRejection', (err) => {
+process.on('unhandledRejection', (err: unknown) => {
   console.error('wa-archive: unhandled rejection:', err);
 });

@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendAudit, readAudit, renderAuditEntry } from '../lib/audit.mjs';
-import { tempDir } from './helpers.mjs';
+import { appendAudit, readAudit, renderAuditEntry } from '../lib/audit.js';
+import { tempDir } from './helpers.js';
 
 test('appendAudit/readAudit round-trip with filters', (t) => {
   const dir = tempDir(t);
@@ -20,8 +20,10 @@ test('appendAudit/readAudit round-trip with filters', (t) => {
 
   const all = readAudit({ auditPath, limit: 10 });
   assert.equal(all.length, 3); // malformed line skipped
-  assert.ok(all[0].ts >= now); // newest first
-  assert.equal(all[0].chat_jid, '6591234567@s.whatsapp.net');
+  const first = all[0];
+  assert.ok(first);
+  assert.ok(first.ts! >= now); // newest first
+  assert.equal(first.chat_jid, '6591234567@s.whatsapp.net');
 
   const byChat = readAudit({ auditPath, chatJid: '120363@g.us', limit: 10 });
   assert.equal(byChat.length, 1);

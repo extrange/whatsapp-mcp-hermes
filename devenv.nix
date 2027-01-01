@@ -26,13 +26,13 @@
     # it cannot block a leaked secret before it lands.
     gitleaks.enable = true;
 
-    # Syntax-check staged ES modules. node --check takes a single file, hence
-    # the bash loop wrapper.
-    node-syntax-check = {
+    # Type-check the whole project (TypeScript). Replaces the old
+    # node-syntax-check hook — tsc subsumes syntax checking for .ts files.
+    tsc-typecheck = {
       enable = true;
-      name = "node-syntax-check";
-      files = "\\.mjs$";
-      entry = ''bash -c 'for f in "$@"; do node --check "$f" || exit 1; done' --'';
+      name = "tsc-typecheck";
+      pass_filenames = false;
+      entry = ''bash -c '[ -d node_modules ] || npm ci || exit 1; exec ./node_modules/.bin/tsc --noEmit' '';
     };
 
     # Run the test suite (node:test) on every commit and under `devenv test`
