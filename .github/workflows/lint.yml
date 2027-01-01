@@ -19,4 +19,4 @@ concurrency:
 
 jobs:
   devenv-test:
-    uses: extrange/actions/.github/workflows/devenv-test.yml@v1.7
+    uses: extrange/actions/.github/workflows/devenv-test.yml@be45504d7fa69cf0016c5aadedb6eaf0ba295cf7 # v1.7
