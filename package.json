@@ -9,7 +9,8 @@
     "url": "https://github.com/extrange/whatsapp-mcp-hermes.git"
   },
   "scripts": {
-    "start": "node index.mjs"
+    "start": "node index.mjs",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=22"

@@ -34,7 +34,20 @@
       files = "\\.mjs$";
       entry = ''bash -c 'for f in "$@"; do node --check "$f" || exit 1; done' --'';
     };
+
+    # Run the test suite (node:test) on every commit and under `devenv test`
+    # (CI). Self-installs dependencies on a fresh checkout; better-sqlite3
+    # ships node-24 prebuilds, so no compiler is needed.
+    npm-test = {
+      enable = true;
+      name = "npm-test";
+      pass_filenames = false;
+      entry = ''bash -c '[ -d node_modules ] || npm ci || exit 1; exec npm test' '';
+    };
   };
+
+  # Dev convenience: ensure dependencies exist when entering the shell.
+  enterShell = ''[ -d node_modules ] || npm ci'';
 
   # pre-commit: for running the hooks by hand; nodejs: the node-syntax-check
   # hook and local development.
