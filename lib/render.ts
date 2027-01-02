@@ -211,6 +211,22 @@ export function parseContent(msg: RawMessage): ParsedContent {
   return { text, msgType, mediaMime, mediaKind };
 }
 
+/**
+ * Should this INBOUND (not-fromMe) message bump the chat's unread mirror?
+ *
+ * Mirrors what the phone actually badges — real-content messages only:
+ * - stubs (system events: joins, group-info changes, ephemeral toggles…) are
+ *   never badged (Baileys/WAWeb agree: `!messageStubType`),
+ * - reactions and protocol envelopes (control messages like call receipts,
+ *   sticker enablers) are not badged,
+ * - content-less placeholders — empty `{}`, sender-key distribution, history
+ *   notices — render as `[other]` with no text and are not badged.
+ */
+export function countsTowardUnread(messageStubType: number | null | undefined, msgType: string): boolean {
+  if (messageStubType != null) return false;
+  return msgType !== 'reaction' && msgType !== 'protocol' && msgType !== 'other';
+}
+
 /** Known fileLength (if any) for a media message, in bytes, or null. */
 export function mediaLength(msg: RawMessage): number | null {
   const content = normalizeMessageContent(msg.message ?? null);

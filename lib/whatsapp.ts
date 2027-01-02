@@ -20,6 +20,7 @@ import {
 } from './jids.js';
 import {
   parseContent,
+  countsTowardUnread,
   mediaLength,
   toSeconds,
   extForMime,
@@ -246,9 +247,18 @@ export function startArchive({ store }: { store: Store }) {
           preview,
         });
 
-        if (!fromMe) {
+        if (fromMe) {
+          // Sending from any of the account's devices marks the chat read
+          // there — the phone clears its badge on send. Mirror that: zero
+          // the counter and advance the watermark. Live messages only:
+          // history-sync replays of old own-messages must not clear genuine
+          // unread.
+          if (type === 'notify') store.markChatRead(storeJid, ts);
+        } else {
           state.lastInboundTs = Math.max(state.lastInboundTs, ts);
-          if (isNew) store.incrementChatUnread(storeJid);
+          // Only badge-worthy messages bump the mirror (see countsTowardUnread);
+          // redeliveries must not double-count.
+          if (isNew && countsTowardUnread(msg.messageStubType, msgType)) store.incrementChatUnread(storeJid);
           if (msg.pushName && senderJid) {
             store.upsertContact({ jid: senderJid, namePush: msg.pushName });
           }
